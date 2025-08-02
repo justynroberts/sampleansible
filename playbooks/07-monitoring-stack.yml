@@ -1,0 +1,292 @@
+---
+# Playbook: Monitoring Stack (Prometheus + Grafana + Node Exporter)
+# Description: Deploys comprehensive monitoring with Prometheus, Grafana, and Node Exporter
+# Usage: ansible-playbook -i inventory 07-monitoring-stack.yml -e @vars.yml
+# Variables: monitoring_admin_password, grafana_admin_password
+
+- name: Monitoring Stack Setup
+  hosts: all
+  become: yes
+  gather_facts: yes
+  
+  tasks:
+    - name: Update apt cache (Debian/Ubuntu)
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+      when: ansible_os_family == "Debian"
+      
+    - name: Create monitoring user
+      user:
+        name: monitoring
+        shell: /bin/false
+        home: /var/lib/monitoring
+        createhome: no
+        system: yes
+        
+    - name: Create monitoring directories
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: monitoring
+        group: monitoring
+        mode: '0755'
+      loop:
+        - /var/lib/monitoring
+        - /etc/prometheus
+        - /var/lib/prometheus
+        - /etc/grafana
+        - /var/lib/grafana
+        
+    - name: Download and install Prometheus
+      block:
+        - name: Download Prometheus
+          get_url:
+            url: "https://github.com/prometheus/prometheus/releases/download/v{{ prometheus_version | default('2.40.1') }}/prometheus-{{ prometheus_version | default('2.40.1') }}.linux-amd64.tar.gz"
+            dest: "/tmp/prometheus.tar.gz"
+            
+        - name: Extract Prometheus
+          unarchive:
+            src: "/tmp/prometheus.tar.gz"
+            dest: "/tmp"
+            remote_src: yes
+            
+        - name: Install Prometheus binaries
+          copy:
+            src: "/tmp/prometheus-{{ prometheus_version | default('2.40.1') }}.linux-amd64/{{ item }}"
+            dest: "/usr/local/bin/{{ item }}"
+            owner: root
+            group: root
+            mode: '0755'
+            remote_src: yes
+          loop:
+            - prometheus
+            - promtool
+            
+        - name: Install Prometheus console files
+          copy:
+            src: "/tmp/prometheus-{{ prometheus_version | default('2.40.1') }}.linux-amd64/{{ item }}"
+            dest: "/etc/prometheus/{{ item }}"
+            owner: monitoring
+            group: monitoring
+            mode: '0644'
+            remote_src: yes
+          loop:
+            - consoles
+            - console_libraries
+            
+    - name: Download and install Node Exporter
+      block:
+        - name: Download Node Exporter
+          get_url:
+            url: "https://github.com/prometheus/node_exporter/releases/download/v{{ node_exporter_version | default('1.4.0') }}/node_exporter-{{ node_exporter_version | default('1.4.0') }}.linux-amd64.tar.gz"
+            dest: "/tmp/node_exporter.tar.gz"
+            
+        - name: Extract Node Exporter
+          unarchive:
+            src: "/tmp/node_exporter.tar.gz"
+            dest: "/tmp"
+            remote_src: yes
+            
+        - name: Install Node Exporter binary
+          copy:
+            src: "/tmp/node_exporter-{{ node_exporter_version | default('1.4.0') }}.linux-amd64/node_exporter"
+            dest: "/usr/local/bin/node_exporter"
+            owner: root
+            group: root
+            mode: '0755'
+            remote_src: yes
+            
+    - name: Install Grafana (Debian/Ubuntu)
+      block:
+        - name: Add Grafana GPG key
+          apt_key:
+            url: https://packages.grafana.com/gpg.key
+            state: present
+            
+        - name: Add Grafana repository
+          apt_repository:
+            repo: "deb https://packages.grafana.com/oss/deb stable main"
+            state: present
+            
+        - name: Install Grafana
+          apt:
+            name: grafana
+            state: present
+            update_cache: yes
+      when: ansible_os_family == "Debian"
+      
+    - name: Install Grafana (RHEL/CentOS)
+      block:
+        - name: Add Grafana repository
+          yum_repository:
+            name: grafana
+            description: Grafana
+            baseurl: https://packages.grafana.com/oss/rpm
+            gpgcheck: yes
+            gpgkey: https://packages.grafana.com/gpg.key
+            enabled: yes
+            
+        - name: Install Grafana
+          yum:
+            name: grafana
+            state: present
+      when: ansible_os_family == "RedHat"
+      
+    - name: Configure Prometheus
+      copy:
+        content: |
+          global:
+            scrape_interval: 15s
+            evaluation_interval: 15s
+          
+          rule_files:
+            # - "first_rules.yml"
+            # - "second_rules.yml"
+          
+          scrape_configs:
+            - job_name: 'prometheus'
+              static_configs:
+                - targets: ['localhost:9090']
+          
+            - job_name: 'node'
+              static_configs:
+                - targets: ['localhost:9100']
+          
+            - job_name: 'grafana'
+              static_configs:
+                - targets: ['localhost:3000']
+        dest: /etc/prometheus/prometheus.yml
+        owner: monitoring
+        group: monitoring
+        mode: '0644'
+      notify: restart prometheus
+      
+    - name: Create Prometheus systemd service
+      copy:
+        content: |
+          [Unit]
+          Description=Prometheus
+          Wants=network-online.target
+          After=network-online.target
+          
+          [Service]
+          User=monitoring
+          Group=monitoring
+          Type=simple
+          ExecStart=/usr/local/bin/prometheus \
+              --config.file /etc/prometheus/prometheus.yml \
+              --storage.tsdb.path /var/lib/prometheus/ \
+              --web.console.templates=/etc/prometheus/consoles \
+              --web.console.libraries=/etc/prometheus/console_libraries \
+              --web.listen-address=0.0.0.0:9090 \
+              --web.enable-lifecycle
+          
+          [Install]
+          WantedBy=multi-user.target
+        dest: /etc/systemd/system/prometheus.service
+      notify:
+        - reload systemd
+        - restart prometheus
+        
+    - name: Create Node Exporter systemd service
+      copy:
+        content: |
+          [Unit]
+          Description=Node Exporter
+          Wants=network-online.target
+          After=network-online.target
+          
+          [Service]
+          User=monitoring
+          Group=monitoring
+          Type=simple
+          ExecStart=/usr/local/bin/node_exporter
+          
+          [Install]
+          WantedBy=multi-user.target
+        dest: /etc/systemd/system/node_exporter.service
+      notify:
+        - reload systemd
+        - restart node_exporter
+        
+    - name: Configure Grafana
+      lineinfile:
+        path: /etc/grafana/grafana.ini
+        regexp: "^{{ item.key }}"
+        line: "{{ item.key }} = {{ item.value }}"
+        backup: yes
+      loop:
+        - { key: "admin_password", value: "{{ grafana_admin_password | default('admin') }}" }
+        - { key: "allow_sign_up", value: "false" }
+        - { key: "disable_gravatar", value: "true" }
+      notify: restart grafana
+      
+    - name: Set correct ownership for monitoring directories
+      file:
+        path: "{{ item }}"
+        owner: monitoring
+        group: monitoring
+        recurse: yes
+      loop:
+        - /var/lib/prometheus
+        - /etc/prometheus
+        
+    - name: Set correct ownership for Grafana directories
+      file:
+        path: "{{ item }}"
+        owner: grafana
+        group: grafana
+        recurse: yes
+      loop:
+        - /var/lib/grafana
+        - /etc/grafana
+        
+    - name: Start and enable monitoring services
+      systemd:
+        name: "{{ item }}"
+        state: started
+        enabled: yes
+        daemon_reload: yes
+      loop:
+        - prometheus
+        - node_exporter
+        - grafana-server
+        
+    - name: Wait for services to start
+      wait_for:
+        port: "{{ item }}"
+        host: "127.0.0.1"
+        delay: 10
+        timeout: 60
+      loop:
+        - 9090  # Prometheus
+        - 9100  # Node Exporter
+        - 3000  # Grafana
+        
+    - name: Display monitoring URLs
+      debug:
+        msg:
+          - "Prometheus: http://{{ ansible_default_ipv4.address }}:9090"
+          - "Grafana: http://{{ ansible_default_ipv4.address }}:3000 (admin/{{ grafana_admin_password | default('admin') }})"
+          - "Node Exporter: http://{{ ansible_default_ipv4.address }}:9100"
+          
+  handlers:
+    - name: reload systemd
+      systemd:
+        daemon_reload: yes
+        
+    - name: restart prometheus
+      systemd:
+        name: prometheus
+        state: restarted
+        
+    - name: restart node_exporter
+      systemd:
+        name: node_exporter
+        state: restarted
+        
+    - name: restart grafana
+      systemd:
+        name: grafana-server
+        state: restarted

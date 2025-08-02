@@ -1,0 +1,204 @@
+---
+# Playbook: Backup and Restore System
+# Description: Automated backup solution for system files and databases with retention
+# Usage: ansible-playbook -i inventory 08-backup-restore.yml -e @vars.yml
+# Variables: backup_sources, backup_destination, backup_retention_days
+
+- name: Backup and Restore System
+  hosts: all
+  become: yes
+  gather_facts: yes
+  
+  tasks:
+    - name: Install backup tools (Debian/Ubuntu)
+      apt:
+        name:
+          - rsync
+          - tar
+          - gzip
+          - cron
+        state: present
+      when: ansible_os_family == "Debian"
+      
+    - name: Install backup tools (RHEL/CentOS)
+      yum:
+        name:
+          - rsync
+          - tar
+          - gzip
+          - cronie
+        state: present
+      when: ansible_os_family == "RedHat"
+      
+    - name: Create backup directory
+      file:
+        path: "{{ backup_destination | default('/var/backups') }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+        
+    - name: Create backup script
+      copy:
+        content: |
+          #!/bin/bash
+          
+          BACKUP_DIR="{{ backup_destination | default('/var/backups') }}"
+          DATE=$(date +%Y%m%d_%H%M%S)
+          HOSTNAME=$(hostname)
+          RETENTION_DAYS="{{ backup_retention_days | default('7') }}"
+          
+          # Create backup subdirectory
+          BACKUP_PATH="$BACKUP_DIR/$HOSTNAME/$DATE"
+          mkdir -p "$BACKUP_PATH"
+          
+          # Log file
+          LOG_FILE="$BACKUP_DIR/$HOSTNAME/backup.log"
+          
+          echo "$(date): Starting backup" >> "$LOG_FILE"
+          
+          # Backup system files
+          {% for source in backup_sources | default(['/etc', '/home', '/root', '/var/log']) %}
+          if [ -d "{{ source }}" ]; then
+              echo "$(date): Backing up {{ source }}" >> "$LOG_FILE"
+              tar -czf "$BACKUP_PATH/{{ source | basename }}.tar.gz" "{{ source }}" 2>> "$LOG_FILE"
+          fi
+          {% endfor %}
+          
+          # Backup MySQL databases if MySQL is installed
+          if command -v mysqldump &> /dev/null; then
+              if [ -f "/root/.my.cnf" ]; then
+                  echo "$(date): Backing up MySQL databases" >> "$LOG_FILE"
+                  mysqldump --all-databases --single-transaction --routines --triggers > "$BACKUP_PATH/mysql_all_databases.sql" 2>> "$LOG_FILE"
+                  gzip "$BACKUP_PATH/mysql_all_databases.sql"
+              fi
+          fi
+          
+          # Create system info backup
+          echo "$(date): Creating system info backup" >> "$LOG_FILE"
+          {
+              echo "=== System Information ==="
+              uname -a
+              echo ""
+              echo "=== Disk Usage ==="
+              df -h
+              echo ""
+              echo "=== Memory Usage ==="
+              free -h
+              echo ""
+              echo "=== Installed Packages ==="
+              if command -v dpkg &> /dev/null; then
+                  dpkg -l
+              elif command -v rpm &> /dev/null; then
+                  rpm -qa
+              fi
+              echo ""
+              echo "=== Network Configuration ==="
+              ip addr show
+              echo ""
+              echo "=== Running Services ==="
+              systemctl list-units --type=service --state=active
+          } > "$BACKUP_PATH/system_info.txt"
+          
+          # Calculate backup size
+          BACKUP_SIZE=$(du -sh "$BACKUP_PATH" | cut -f1)
+          echo "$(date): Backup completed. Size: $BACKUP_SIZE" >> "$LOG_FILE"
+          
+          # Clean up old backups
+          echo "$(date): Cleaning up backups older than $RETENTION_DAYS days" >> "$LOG_FILE"
+          find "$BACKUP_DIR/$HOSTNAME" -maxdepth 1 -type d -name "20*" -mtime +$RETENTION_DAYS -exec rm -rf {} \;
+          
+          echo "$(date): Backup process finished" >> "$LOG_FILE"
+        dest: /usr/local/bin/system_backup.sh
+        owner: root
+        group: root
+        mode: '0755'
+        
+    - name: Create restore script
+      copy:
+        content: |
+          #!/bin/bash
+          
+          BACKUP_DIR="{{ backup_destination | default('/var/backups') }}"
+          HOSTNAME=$(hostname)
+          
+          if [ -z "$1" ]; then
+              echo "Usage: $0 <backup_date>"
+              echo "Available backups:"
+              ls -1 "$BACKUP_DIR/$HOSTNAME/" | grep "^20"
+              exit 1
+          fi
+          
+          BACKUP_DATE="$1"
+          RESTORE_PATH="$BACKUP_DIR/$HOSTNAME/$BACKUP_DATE"
+          
+          if [ ! -d "$RESTORE_PATH" ]; then
+              echo "Backup directory $RESTORE_PATH not found"
+              exit 1
+          fi
+          
+          echo "Available files in backup $BACKUP_DATE:"
+          ls -la "$RESTORE_PATH"
+          echo ""
+          echo "To restore a specific file/directory:"
+          echo "tar -xzf $RESTORE_PATH/<file>.tar.gz -C /"
+          echo ""
+          echo "To restore MySQL:"
+          echo "zcat $RESTORE_PATH/mysql_all_databases.sql.gz | mysql"
+        dest: /usr/local/bin/system_restore.sh
+        owner: root
+        group: root
+        mode: '0755'
+        
+    - name: Schedule daily backups
+      cron:
+        name: "System backup"
+        minute: "{{ backup_schedule.minute | default('0') }}"
+        hour: "{{ backup_schedule.hour | default('2') }}"
+        job: "/usr/local/bin/system_backup.sh"
+        user: root
+      when: backup_schedule_enabled | default(true)
+      
+    - name: Create backup monitoring script
+      copy:
+        content: |
+          #!/bin/bash
+          
+          BACKUP_DIR="{{ backup_destination | default('/var/backups') }}"
+          HOSTNAME=$(hostname)
+          LOG_FILE="$BACKUP_DIR/$HOSTNAME/backup.log"
+          
+          if [ ! -f "$LOG_FILE" ]; then
+              echo "No backup log found at $LOG_FILE"
+              exit 1
+          fi
+          
+          echo "=== Last 10 Backup Log Entries ==="
+          tail -10 "$LOG_FILE"
+          echo ""
+          
+          echo "=== Backup Directory Usage ==="
+          du -sh "$BACKUP_DIR/$HOSTNAME"/* 2>/dev/null | tail -10
+          echo ""
+          
+          echo "=== Available Backups ==="
+          ls -la "$BACKUP_DIR/$HOSTNAME/" | grep "^d" | grep "20"
+        dest: /usr/local/bin/backup_status.sh
+        owner: root
+        group: root
+        mode: '0755'
+        
+    - name: Run initial backup if requested
+      command: /usr/local/bin/system_backup.sh
+      when: run_initial_backup | default(false)
+      
+    - name: Display backup information
+      debug:
+        msg:
+          - "Backup system configured successfully"
+          - "Backup directory: {{ backup_destination | default('/var/backups') }}"
+          - "Retention: {{ backup_retention_days | default('7') }} days"
+          - "Schedule: {{ backup_schedule.hour | default('2') }}:{{ backup_schedule.minute | default('0') }} daily"
+          - "Manual backup: /usr/local/bin/system_backup.sh"
+          - "Check status: /usr/local/bin/backup_status.sh"
+          - "Restore help: /usr/local/bin/system_restore.sh"

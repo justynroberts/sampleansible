@@ -1,0 +1,369 @@
+---
+# Playbook: Elasticsearch Setup
+# Description: Installs Elasticsearch for log aggregation with index templates and lifecycle management
+# Usage: ansible-playbook -i inventory 13-elasticsearch-setup.yml -e @vars.yml
+# Variables: elastic_heap_size, elastic_cluster_name, elastic_node_name
+
+- name: Elasticsearch Setup
+  hosts: all
+  become: yes
+  gather_facts: yes
+  
+  tasks:
+    - name: Update system packages
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+      when: ansible_os_family == "Debian"
+      
+    - name: Update system packages (RHEL/CentOS)
+      yum:
+        name: '*'
+        state: latest
+      when: ansible_os_family == "RedHat"
+      
+    - name: Install Java (required for Elasticsearch)
+      package:
+        name: "{{ 'openjdk-11-jdk' if ansible_os_family == 'Debian' else 'java-11-openjdk' }}"
+        state: present
+        
+    - name: Add Elasticsearch GPG key
+      apt_key:
+        url: https://artifacts.elastic.co/GPG-KEY-elasticsearch
+        state: present
+      when: ansible_os_family == "Debian"
+      
+    - name: Add Elasticsearch repository (Debian/Ubuntu)
+      apt_repository:
+        repo: "deb https://artifacts.elastic.co/packages/8.x/apt stable main"
+        state: present
+      when: ansible_os_family == "Debian"
+      
+    - name: Add Elasticsearch repository (RHEL/CentOS)
+      yum_repository:
+        name: elasticsearch
+        description: Elasticsearch repository for 8.x packages
+        baseurl: https://artifacts.elastic.co/packages/8.x/yum
+        gpgcheck: yes
+        gpgkey: https://artifacts.elastic.co/GPG-KEY-elasticsearch
+        enabled: yes
+      when: ansible_os_family == "RedHat"
+      
+    - name: Install Elasticsearch
+      package:
+        name: elasticsearch
+        state: present
+        
+    - name: Create Elasticsearch user and group
+      user:
+        name: elasticsearch
+        group: elasticsearch
+        shell: /bin/false
+        home: /var/lib/elasticsearch
+        createhome: no
+        system: yes
+        
+    - name: Create Elasticsearch directories
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: elasticsearch
+        group: elasticsearch
+        mode: '0755'
+      loop:
+        - /var/lib/elasticsearch
+        - /var/log/elasticsearch
+        - /etc/elasticsearch
+        - /etc/elasticsearch/certs
+        
+    - name: Configure Elasticsearch
+      copy:
+        content: |
+          # Elasticsearch Configuration
+          
+          # Cluster
+          cluster.name: {{ elastic_cluster_name | default('elasticsearch') }}
+          node.name: {{ elastic_node_name | default(ansible_hostname) }}
+          
+          # Paths
+          path.data: /var/lib/elasticsearch
+          path.logs: /var/log/elasticsearch
+          
+          # Network
+          network.host: {{ elastic_network_host | default('127.0.0.1') }}
+          http.port: {{ elastic_http_port | default('9200') }}
+          
+          # Discovery
+          discovery.type: {{ elastic_discovery_type | default('single-node') }}
+          
+          # Security
+          xpack.security.enabled: {{ elastic_security_enabled | default('false') }}
+          xpack.security.enrollment.enabled: {{ elastic_enrollment_enabled | default('false') }}
+          
+          # SSL/TLS
+          xpack.security.http.ssl:
+            enabled: {{ elastic_ssl_enabled | default('false') }}
+            keystore.path: certs/http.p12
+          
+          xpack.security.transport.ssl:
+            enabled: {{ elastic_transport_ssl_enabled | default('false') }}
+            verification_mode: certificate
+            keystore.path: certs/transport.p12
+            truststore.path: certs/transport.p12
+          
+          # Monitoring
+          xpack.monitoring.collection.enabled: true
+          
+          # Index Settings
+          action.auto_create_index: {{ elastic_auto_create_index | default('+apm-*-transaction*,+apm-*-span*,+apm-*-metric*,+apm-*-error*,+apm-*-profile*,+metricbeat-*,+filebeat-*,+packetbeat-*,+winlogbeat-*,+auditbeat-*,+heartbeat-*,+functionbeat-*,+*beat-*,+logstash-*,.monitoring-*,.watches,.triggered_watches,.watcher-history-*,.ml-*') }}
+          
+          # Memory and Performance
+          bootstrap.memory_lock: true
+          indices.memory.index_buffer_size: 10%
+          indices.memory.min_index_buffer_size: 48mb
+          
+          # Logging
+          logger.org.elasticsearch.deprecation: warn
+        dest: /etc/elasticsearch/elasticsearch.yml
+        owner: root
+        group: elasticsearch
+        mode: '0660'
+        backup: yes
+      notify: restart elasticsearch
+      
+    - name: Configure JVM heap size
+      lineinfile:
+        path: /etc/elasticsearch/jvm.options
+        regexp: "{{ item.regexp }}"
+        line: "{{ item.line }}"
+        backup: yes
+      loop:
+        - { regexp: '^-Xms', line: "-Xms{{ elastic_heap_size | default('1g') }}" }
+        - { regexp: '^-Xmx', line: "-Xmx{{ elastic_heap_size | default('1g') }}" }
+      notify: restart elasticsearch
+      
+    - name: Set memory lock limit for elasticsearch user
+      lineinfile:
+        path: /etc/security/limits.conf
+        line: "elasticsearch - memlock unlimited"
+        
+    - name: Configure systemd service for memory locking
+      copy:
+        content: |
+          [Service]
+          LimitMEMLOCK=infinity
+          LimitNOFILE=65535
+          LimitNPROC=4096
+          LimitAS=infinity
+          LimitFSIZE=infinity
+          TimeoutStopSec=0
+          KillSignal=SIGTERM
+          KillMode=process
+          SendSIGKILL=no
+          SuccessExitStatus=143
+          Restart=on-failure
+          RestartSec=5
+        dest: /etc/systemd/system/elasticsearch.service.d/override.conf
+      notify:
+        - reload systemd
+        - restart elasticsearch
+        
+    - name: Create systemd override directory
+      file:
+        path: /etc/systemd/system/elasticsearch.service.d
+        state: directory
+        
+    - name: Set kernel parameters for Elasticsearch
+      sysctl:
+        name: "{{ item.name }}"
+        value: "{{ item.value }}"
+        state: present
+        reload: yes
+      loop:
+        - { name: vm.max_map_count, value: 262144 }
+        - { name: fs.file-max, value: 65536 }
+        
+    - name: Start and enable Elasticsearch service
+      systemd:
+        name: elasticsearch
+        state: started
+        enabled: yes
+        daemon_reload: yes
+        
+    - name: Wait for Elasticsearch to start
+      wait_for:
+        port: "{{ elastic_http_port | default('9200') }}"
+        host: "{{ elastic_network_host | default('127.0.0.1') }}"
+        delay: 30
+        timeout: 300
+        
+    - name: Create index templates
+      uri:
+        url: "http://{{ elastic_network_host | default('127.0.0.1') }}:{{ elastic_http_port | default('9200') }}/_index_template/logs"
+        method: PUT
+        body_format: json
+        body:
+          index_patterns:
+            - "logs-*"
+            - "filebeat-*"
+            - "logstash-*"
+          template:
+            settings:
+              number_of_shards: 1
+              number_of_replicas: 0
+              index.refresh_interval: "5s"
+              index.max_age: "{{ elastic_log_retention | default('30d') }}"
+            mappings:
+              properties:
+                "@timestamp":
+                  type: date
+                message:
+                  type: text
+                  analyzer: standard
+                level:
+                  type: keyword
+                service:
+                  type: keyword
+                host:
+                  type: keyword
+        status_code: 200
+      when: elastic_create_templates | default(true)
+      
+    - name: Create lifecycle policy
+      uri:
+        url: "http://{{ elastic_network_host | default('127.0.0.1') }}:{{ elastic_http_port | default('9200') }}/_ilm/policy/logs-policy"
+        method: PUT
+        body_format: json
+        body:
+          policy:
+            phases:
+              hot:
+                actions:
+                  rollover:
+                    max_size: "{{ elastic_rollover_size | default('5gb') }}"
+                    max_age: "{{ elastic_rollover_age | default('1d') }}"
+              delete:
+                min_age: "{{ elastic_log_retention | default('30d') }}"
+                actions:
+                  delete: {}
+        status_code: 200
+      when: elastic_create_ilm | default(true)
+      
+    - name: Create monitoring script
+      copy:
+        content: |
+          #!/bin/bash
+          
+          ELASTIC_URL="http://{{ elastic_network_host | default('127.0.0.1') }}:{{ elastic_http_port | default('9200') }}"
+          
+          echo "=== Elasticsearch Cluster Health ==="
+          curl -s "$ELASTIC_URL/_cluster/health?pretty"
+          
+          echo ""
+          echo "=== Node Information ==="
+          curl -s "$ELASTIC_URL/_nodes/_local/stats/os,process,jvm,indices?pretty" | jq '.nodes[] | {name: .name, heap_used_percent: .jvm.mem.heap_used_percent, load_average: .os.cpu.load_average, disk_free: .fs.total.free_in_bytes}'
+          
+          echo ""
+          echo "=== Index Statistics ==="
+          curl -s "$ELASTIC_URL/_cat/indices?v&s=store.size:desc"
+          
+          echo ""
+          echo "=== Recent Indices ==="
+          curl -s "$ELASTIC_URL/_cat/indices?v&s=creation.date:desc" | head -10
+          
+          echo ""
+          echo "=== Cluster Settings ==="
+          curl -s "$ELASTIC_URL/_cluster/settings?pretty&include_defaults=true" | jq '.defaults.cluster'
+          
+          echo ""
+          echo "=== Thread Pool Stats ==="
+          curl -s "$ELASTIC_URL/_nodes/_local/stats/thread_pool?pretty" | jq '.nodes[] | .thread_pool | {search: .search, index: .index, bulk: .bulk}'
+        dest: /usr/local/bin/elasticsearch_monitor.sh
+        owner: root
+        group: root
+        mode: '0755'
+        
+    - name: Create maintenance script
+      copy:
+        content: |
+          #!/bin/bash
+          
+          ELASTIC_URL="http://{{ elastic_network_host | default('127.0.0.1') }}:{{ elastic_http_port | default('9200') }}"
+          RETENTION_DAYS="{{ elastic_maintenance_retention | default('30') }}"
+          
+          echo "=== Elasticsearch Maintenance Started at $(date) ==="
+          
+          # Force merge old indices
+          echo "Force merging indices older than 7 days..."
+          curl -s "$ELASTIC_URL/_cat/indices?h=index,creation.date.string" | \
+          while read index date; do
+              if [[ "$date" < "$(date -d '7 days ago' '+%Y-%m-%dT%H:%M:%S.%3NZ')" ]]; then
+                  echo "Force merging index: $index"
+                  curl -s -X POST "$ELASTIC_URL/$index/_forcemerge?max_num_segments=1" > /dev/null
+              fi
+          done
+          
+          # Delete old indices
+          echo "Deleting indices older than $RETENTION_DAYS days..."
+          curl -s "$ELASTIC_URL/_cat/indices?h=index,creation.date.string" | \
+          while read index date; do
+              if [[ "$date" < "$(date -d "$RETENTION_DAYS days ago" '+%Y-%m-%dT%H:%M:%S.%3NZ')" ]]; then
+                  echo "Deleting old index: $index"
+                  curl -s -X DELETE "$ELASTIC_URL/$index" > /dev/null
+              fi
+          done
+          
+          # Clear cache
+          echo "Clearing cache..."
+          curl -s -X POST "$ELASTIC_URL/_cache/clear" > /dev/null
+          
+          # Optimize allocation
+          echo "Optimizing shard allocation..."
+          curl -s -X PUT "$ELASTIC_URL/_cluster/settings" -H 'Content-Type: application/json' -d '{
+              "transient": {
+                  "cluster.routing.allocation.enable": "all"
+              }
+          }' > /dev/null
+          
+          echo "=== Maintenance completed at $(date) ==="
+        dest: /usr/local/bin/elasticsearch_maintenance.sh
+        owner: root
+        group: root
+        mode: '0755'
+        
+    - name: Schedule Elasticsearch maintenance
+      cron:
+        name: "Elasticsearch maintenance"
+        minute: "0"
+        hour: "3"
+        job: "/usr/local/bin/elasticsearch_maintenance.sh"
+        user: root
+      when: elastic_maintenance_enabled | default(true)
+      
+    - name: Test Elasticsearch connectivity
+      uri:
+        url: "http://{{ elastic_network_host | default('127.0.0.1') }}:{{ elastic_http_port | default('9200') }}/_cluster/health"
+        method: GET
+      register: elastic_health
+      
+    - name: Display Elasticsearch information
+      debug:
+        msg:
+          - "Elasticsearch installation completed successfully"
+          - "Cluster: {{ elastic_cluster_name | default('elasticsearch') }}"
+          - "Node: {{ elastic_node_name | default(ansible_hostname) }}"
+          - "URL: http://{{ elastic_network_host | default('127.0.0.1') }}:{{ elastic_http_port | default('9200') }}"
+          - "Heap size: {{ elastic_heap_size | default('1g') }}"
+          - "Health status: {{ elastic_health.json.status if elastic_health.json is defined else 'Unknown' }}"
+          - "Monitor cluster: /usr/local/bin/elasticsearch_monitor.sh"
+          - "Maintenance script: /usr/local/bin/elasticsearch_maintenance.sh"
+          
+  handlers:
+    - name: reload systemd
+      systemd:
+        daemon_reload: yes
+        
+    - name: restart elasticsearch
+      systemd:
+        name: elasticsearch
+        state: restarted

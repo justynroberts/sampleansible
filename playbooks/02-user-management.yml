@@ -1,0 +1,75 @@
+---
+# Playbook: User Management
+# Description: Creates user accounts, manages SSH keys, and configures sudo access
+# Usage: ansible-playbook -i inventory 02-user-management.yml -e @vars.yml
+# Variables required: admin_users (list with username, groups, shell, ssh_key)
+
+- name: User Management
+  hosts: all
+  become: yes
+  gather_facts: yes
+  
+  tasks:
+    - name: Ensure admin groups exist
+      group:
+        name: "{{ item }}"
+        state: present
+      loop:
+        - sudo
+        - adm
+        - wheel
+      
+    - name: Create admin users
+      user:
+        name: "{{ item.username }}"
+        groups: "{{ item.groups | join(',') }}"
+        shell: "{{ item.shell | default('/bin/bash') }}"
+        createhome: yes
+        state: present
+      loop: "{{ admin_users | default([]) }}"
+      when: admin_users is defined
+      
+    - name: Set up SSH directory for users
+      file:
+        path: "/home/{{ item.username }}/.ssh"
+        state: directory
+        owner: "{{ item.username }}"
+        group: "{{ item.username }}"
+        mode: '0700'
+      loop: "{{ admin_users | default([]) }}"
+      when: 
+        - admin_users is defined
+        - item.ssh_key is defined
+      
+    - name: Add SSH public keys
+      authorized_key:
+        user: "{{ item.username }}"
+        key: "{{ item.ssh_key }}"
+        state: present
+      loop: "{{ admin_users | default([]) }}"
+      when: 
+        - admin_users is defined
+        - item.ssh_key is defined
+      
+    - name: Configure sudo access for admin users
+      lineinfile:
+        path: /etc/sudoers.d/{{ item.username }}
+        line: "{{ item.username }} ALL=(ALL) NOPASSWD:ALL"
+        create: yes
+        validate: 'visudo -cf %s'
+        mode: '0440'
+      loop: "{{ admin_users | default([]) }}"
+      when: 
+        - admin_users is defined
+        - "'sudo' in item.groups or 'wheel' in item.groups"
+      
+    - name: Ensure proper permissions on sudoers files
+      file:
+        path: /etc/sudoers.d/{{ item.username }}
+        owner: root
+        group: root
+        mode: '0440'
+      loop: "{{ admin_users | default([]) }}"
+      when: 
+        - admin_users is defined
+        - "'sudo' in item.groups or 'wheel' in item.groups"

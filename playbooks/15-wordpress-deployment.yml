@@ -1,0 +1,543 @@
+---
+# Playbook: WordPress Deployment
+# Description: Complete WordPress deployment with Nginx, PHP-FPM, MySQL integration, and automated backups
+# Usage: ansible-playbook -i inventory 15-wordpress-deployment.yml -e @vars.yml
+# Variables: wordpress_domain, wordpress_db_password, wordpress_admin_password, wordpress_admin_email
+
+- name: WordPress Deployment
+  hosts: all
+  become: yes
+  gather_facts: yes
+  
+  tasks:
+    - name: Update system packages
+      apt:
+        update_cache: yes
+        upgrade: safe
+      when: ansible_os_family == "Debian"
+      
+    - name: Update system packages (RHEL/CentOS)
+      yum:
+        name: '*'
+        state: latest
+      when: ansible_os_family == "RedHat"
+      
+    - name: Install required packages (Debian/Ubuntu)
+      apt:
+        name:
+          - nginx
+          - mysql-server
+          - php-fpm
+          - php-mysql
+          - php-curl
+          - php-gd
+          - php-intl
+          - php-mbstring
+          - php-soap
+          - php-xml
+          - php-xmlrpc
+          - php-zip
+          - php-cli
+          - wget
+          - unzip
+          - python3-pymysql
+        state: present
+      when: ansible_os_family == "Debian"
+      
+    - name: Install required packages (RHEL/CentOS)
+      yum:
+        name:
+          - nginx
+          - mysql-server
+          - php-fpm
+          - php-mysql
+          - php-curl
+          - php-gd
+          - php-intl
+          - php-mbstring
+          - php-soap
+          - php-xml
+          - php-xmlrpc
+          - php-zip
+          - php-cli
+          - wget
+          - unzip
+          - python3-PyMySQL
+        state: present
+      when: ansible_os_family == "RedHat"
+      
+    - name: Start and enable services
+      systemd:
+        name: "{{ item }}"
+        state: started
+        enabled: yes
+      loop:
+        - nginx
+        - "{{ 'mysql' if ansible_os_family == 'Debian' else 'mysqld' }}"
+        - php-fpm
+        
+    - name: Create WordPress database
+      mysql_db:
+        name: "{{ wordpress_db_name | default('wordpress') }}"
+        state: present
+        login_unix_socket: /var/run/mysqld/mysqld.sock
+      when: ansible_os_family == "Debian"
+      
+    - name: Create WordPress database (RHEL/CentOS)
+      mysql_db:
+        name: "{{ wordpress_db_name | default('wordpress') }}"
+        state: present
+      when: ansible_os_family == "RedHat"
+      
+    - name: Create WordPress database user
+      mysql_user:
+        name: "{{ wordpress_db_user | default('wordpress') }}"
+        password: "{{ wordpress_db_password }}"
+        priv: "{{ wordpress_db_name | default('wordpress') }}.*:ALL"
+        state: present
+        login_unix_socket: /var/run/mysqld/mysqld.sock
+      when: 
+        - wordpress_db_password is defined
+        - ansible_os_family == "Debian"
+        
+    - name: Create WordPress database user (RHEL/CentOS)
+      mysql_user:
+        name: "{{ wordpress_db_user | default('wordpress') }}"
+        password: "{{ wordpress_db_password }}"
+        priv: "{{ wordpress_db_name | default('wordpress') }}.*:ALL"
+        state: present
+      when: 
+        - wordpress_db_password is defined
+        - ansible_os_family == "RedHat"
+        
+    - name: Create WordPress directory
+      file:
+        path: "/var/www/{{ wordpress_domain | default('wordpress') }}"
+        state: directory
+        owner: www-data
+        group: www-data
+        mode: '0755'
+      when: ansible_os_family == "Debian"
+      
+    - name: Create WordPress directory (RHEL/CentOS)
+      file:
+        path: "/var/www/{{ wordpress_domain | default('wordpress') }}"
+        state: directory
+        owner: nginx
+        group: nginx
+        mode: '0755'
+      when: ansible_os_family == "RedHat"
+      
+    - name: Download WordPress
+      get_url:
+        url: https://wordpress.org/latest.tar.gz
+        dest: /tmp/wordpress.tar.gz
+        
+    - name: Extract WordPress
+      unarchive:
+        src: /tmp/wordpress.tar.gz
+        dest: /tmp
+        remote_src: yes
+        
+    - name: Copy WordPress files
+      shell: "cp -R /tmp/wordpress/* /var/www/{{ wordpress_domain | default('wordpress') }}/"
+      
+    - name: Set WordPress ownership (Debian/Ubuntu)
+      file:
+        path: "/var/www/{{ wordpress_domain | default('wordpress') }}"
+        owner: www-data
+        group: www-data
+        recurse: yes
+      when: ansible_os_family == "Debian"
+      
+    - name: Set WordPress ownership (RHEL/CentOS)
+      file:
+        path: "/var/www/{{ wordpress_domain | default('wordpress') }}"
+        owner: nginx
+        group: nginx
+        recurse: yes
+      when: ansible_os_family == "RedHat"
+      
+    - name: Configure PHP-FPM
+      lineinfile:
+        path: "{{ '/etc/php/7.4/fpm/pool.d/www.conf' if ansible_os_family == 'Debian' else '/etc/php-fpm.d/www.conf' }}"
+        regexp: "{{ item.regexp }}"
+        line: "{{ item.line }}"
+        backup: yes
+      loop:
+        - { regexp: '^;cgi.fix_pathinfo=', line: 'cgi.fix_pathinfo=0' }
+        - { regexp: '^upload_max_filesize', line: 'upload_max_filesize = {{ wordpress_max_upload | default("64M") }}' }
+        - { regexp: '^post_max_size', line: 'post_max_size = {{ wordpress_max_upload | default("64M") }}' }
+        - { regexp: '^max_execution_time', line: 'max_execution_time = {{ wordpress_max_execution_time | default("300") }}' }
+        - { regexp: '^memory_limit', line: 'memory_limit = {{ wordpress_memory_limit | default("256M") }}' }
+      notify: restart php-fpm
+      
+    - name: Create WordPress wp-config.php
+      copy:
+        content: |
+          <?php
+          /**
+           * WordPress Configuration File
+           * Generated by Ansible
+           */
+          
+          // ** MySQL settings ** //
+          define('DB_NAME', '{{ wordpress_db_name | default("wordpress") }}');
+          define('DB_USER', '{{ wordpress_db_user | default("wordpress") }}');
+          define('DB_PASSWORD', '{{ wordpress_db_password }}');
+          define('DB_HOST', '{{ wordpress_db_host | default("localhost") }}');
+          define('DB_CHARSET', 'utf8mb4');
+          define('DB_COLLATE', '');
+          
+          // ** Authentication Unique Keys and Salts ** //
+          define('AUTH_KEY',         '{{ wordpress_auth_key | default("put your unique phrase here") }}');
+          define('SECURE_AUTH_KEY',  '{{ wordpress_secure_auth_key | default("put your unique phrase here") }}');
+          define('LOGGED_IN_KEY',    '{{ wordpress_logged_in_key | default("put your unique phrase here") }}');
+          define('NONCE_KEY',        '{{ wordpress_nonce_key | default("put your unique phrase here") }}');
+          define('AUTH_SALT',        '{{ wordpress_auth_salt | default("put your unique phrase here") }}');
+          define('SECURE_AUTH_SALT', '{{ wordpress_secure_auth_salt | default("put your unique phrase here") }}');
+          define('LOGGED_IN_SALT',   '{{ wordpress_logged_in_salt | default("put your unique phrase here") }}');
+          define('NONCE_SALT',       '{{ wordpress_nonce_salt | default("put your unique phrase here") }}');
+          
+          // ** WordPress Database Table prefix ** //
+          $table_prefix = '{{ wordpress_table_prefix | default("wp_") }}';
+          
+          // ** WordPress debugging mode ** //
+          define('WP_DEBUG', {{ wordpress_debug | default("false") }});
+          define('WP_DEBUG_LOG', {{ wordpress_debug_log | default("false") }});
+          define('WP_DEBUG_DISPLAY', {{ wordpress_debug_display | default("false") }});
+          
+          // ** Security ** //
+          define('DISALLOW_FILE_EDIT', true);
+          define('DISALLOW_FILE_MODS', {{ wordpress_disable_file_mods | default("false") }});
+          define('AUTOMATIC_UPDATER_DISABLED', {{ wordpress_disable_auto_update | default("false") }});
+          
+          // ** Performance ** //
+          define('WP_CACHE', {{ wordpress_cache | default("true") }});
+          define('COMPRESS_CSS', true);
+          define('COMPRESS_SCRIPTS', true);
+          define('CONCATENATE_SCRIPTS', false);
+          define('ENFORCE_GZIP', true);
+          
+          // ** SSL ** //
+          {% if wordpress_ssl_enabled | default(false) %}
+          define('FORCE_SSL_ADMIN', true);
+          if (strpos($_SERVER['HTTP_X_FORWARDED_PROTO'], 'https') !== false) {
+              $_SERVER['HTTPS'] = 'on';
+          }
+          {% endif %}
+          
+          // ** WordPress Site URL ** //
+          define('WP_HOME', '{{ wordpress_url | default("http://" + (wordpress_domain | default("localhost"))) }}');
+          define('WP_SITEURL', '{{ wordpress_url | default("http://" + (wordpress_domain | default("localhost"))) }}');
+          
+          // ** Absolute path to the WordPress directory ** //
+          if (!defined('ABSPATH')) {
+              define('ABSPATH', dirname(__FILE__) . '/');
+          }
+          
+          // ** Sets up WordPress vars and included files ** //
+          require_once(ABSPATH . 'wp-settings.php');
+        dest: "/var/www/{{ wordpress_domain | default('wordpress') }}/wp-config.php"
+        owner: www-data
+        group: www-data
+        mode: '0644'
+      when: 
+        - wordpress_db_password is defined
+        - ansible_os_family == "Debian"
+        
+    - name: Create WordPress wp-config.php (RHEL/CentOS)
+      copy:
+        content: |
+          <?php
+          /**
+           * WordPress Configuration File
+           * Generated by Ansible
+           */
+          
+          // ** MySQL settings ** //
+          define('DB_NAME', '{{ wordpress_db_name | default("wordpress") }}');
+          define('DB_USER', '{{ wordpress_db_user | default("wordpress") }}');
+          define('DB_PASSWORD', '{{ wordpress_db_password }}');
+          define('DB_HOST', '{{ wordpress_db_host | default("localhost") }}');
+          define('DB_CHARSET', 'utf8mb4');
+          define('DB_COLLATE', '');
+          
+          // ** Authentication Unique Keys and Salts ** //
+          define('AUTH_KEY',         '{{ wordpress_auth_key | default("put your unique phrase here") }}');
+          define('SECURE_AUTH_KEY',  '{{ wordpress_secure_auth_key | default("put your unique phrase here") }}');
+          define('LOGGED_IN_KEY',    '{{ wordpress_logged_in_key | default("put your unique phrase here") }}');
+          define('NONCE_KEY',        '{{ wordpress_nonce_key | default("put your unique phrase here") }}');
+          define('AUTH_SALT',        '{{ wordpress_auth_salt | default("put your unique phrase here") }}');
+          define('SECURE_AUTH_SALT', '{{ wordpress_secure_auth_salt | default("put your unique phrase here") }}');
+          define('LOGGED_IN_SALT',   '{{ wordpress_logged_in_salt | default("put your unique phrase here") }}');
+          define('NONCE_SALT',       '{{ wordpress_nonce_salt | default("put your unique phrase here") }}');
+          
+          // ** WordPress Database Table prefix ** //
+          $table_prefix = '{{ wordpress_table_prefix | default("wp_") }}';
+          
+          // ** WordPress debugging mode ** //
+          define('WP_DEBUG', {{ wordpress_debug | default("false") }});
+          define('WP_DEBUG_LOG', {{ wordpress_debug_log | default("false") }});
+          define('WP_DEBUG_DISPLAY', {{ wordpress_debug_display | default("false") }});
+          
+          // ** Security ** //
+          define('DISALLOW_FILE_EDIT', true);
+          define('DISALLOW_FILE_MODS', {{ wordpress_disable_file_mods | default("false") }});
+          define('AUTOMATIC_UPDATER_DISABLED', {{ wordpress_disable_auto_update | default("false") }});
+          
+          // ** Performance ** //
+          define('WP_CACHE', {{ wordpress_cache | default("true") }});
+          define('COMPRESS_CSS', true);
+          define('COMPRESS_SCRIPTS', true);
+          define('CONCATENATE_SCRIPTS', false);
+          define('ENFORCE_GZIP', true);
+          
+          // ** SSL ** //
+          {% if wordpress_ssl_enabled | default(false) %}
+          define('FORCE_SSL_ADMIN', true);
+          if (strpos($_SERVER['HTTP_X_FORWARDED_PROTO'], 'https') !== false) {
+              $_SERVER['HTTPS'] = 'on';
+          }
+          {% endif %}
+          
+          // ** WordPress Site URL ** //
+          define('WP_HOME', '{{ wordpress_url | default("http://" + (wordpress_domain | default("localhost"))) }}');
+          define('WP_SITEURL', '{{ wordpress_url | default("http://" + (wordpress_domain | default("localhost"))) }}');
+          
+          // ** Absolute path to the WordPress directory ** //
+          if (!defined('ABSPATH')) {
+              define('ABSPATH', dirname(__FILE__) . '/');
+          }
+          
+          // ** Sets up WordPress vars and included files ** //
+          require_once(ABSPATH . 'wp-settings.php');
+        dest: "/var/www/{{ wordpress_domain | default('wordpress') }}/wp-config.php"
+        owner: nginx
+        group: nginx
+        mode: '0644'
+      when: 
+        - wordpress_db_password is defined
+        - ansible_os_family == "RedHat"
+        
+    - name: Configure Nginx for WordPress
+      copy:
+        content: |
+          server {
+              listen 80;
+              server_name {{ wordpress_domain | default('_') }};
+              root /var/www/{{ wordpress_domain | default('wordpress') }};
+              index index.php index.html index.htm;
+              
+              # Security headers
+              add_header X-Frame-Options "SAMEORIGIN" always;
+              add_header X-XSS-Protection "1; mode=block" always;
+              add_header X-Content-Type-Options "nosniff" always;
+              add_header Referrer-Policy "no-referrer-when-downgrade" always;
+              add_header Content-Security-Policy "default-src 'self' http: https: data: blob: 'unsafe-inline'" always;
+              
+              # WordPress specific rules
+              location / {
+                  try_files $uri $uri/ /index.php?$args;
+              }
+              
+              location ~ \.php$ {
+                  include snippets/fastcgi-php.conf;
+                  fastcgi_pass unix:/var/run/php/php7.4-fpm.sock;
+                  fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+                  include fastcgi_params;
+              }
+              
+              # Deny access to sensitive files
+              location ~ /\.ht {
+                  deny all;
+              }
+              
+              location ~ /wp-config.php {
+                  deny all;
+              }
+              
+              location ~ /readme.html {
+                  deny all;
+              }
+              
+              location ~ /license.txt {
+                  deny all;
+              }
+              
+              # Cache static files
+              location ~* \.(js|css|png|jpg|jpeg|gif|ico|svg)$ {
+                  expires 1y;
+                  add_header Cache-Control "public, immutable";
+                  access_log off;
+              }
+              
+              # Gzip compression
+              gzip on;
+              gzip_vary on;
+              gzip_min_length 1024;
+              gzip_types text/plain text/css text/xml text/javascript application/javascript application/xml+rss application/json;
+              
+              # Security
+              client_max_body_size {{ wordpress_max_upload | default('64M') }};
+          }
+        dest: "/etc/nginx/sites-available/{{ wordpress_domain | default('wordpress') }}"
+        backup: yes
+      when: ansible_os_family == "Debian"
+      notify: restart nginx
+      
+    - name: Configure Nginx for WordPress (RHEL/CentOS)
+      copy:
+        content: |
+          server {
+              listen 80;
+              server_name {{ wordpress_domain | default('_') }};
+              root /var/www/{{ wordpress_domain | default('wordpress') }};
+              index index.php index.html index.htm;
+              
+              # Security headers
+              add_header X-Frame-Options "SAMEORIGIN" always;
+              add_header X-XSS-Protection "1; mode=block" always;
+              add_header X-Content-Type-Options "nosniff" always;
+              add_header Referrer-Policy "no-referrer-when-downgrade" always;
+              add_header Content-Security-Policy "default-src 'self' http: https: data: blob: 'unsafe-inline'" always;
+              
+              # WordPress specific rules
+              location / {
+                  try_files $uri $uri/ /index.php?$args;
+              }
+              
+              location ~ \.php$ {
+                  fastcgi_pass 127.0.0.1:9000;
+                  fastcgi_index index.php;
+                  fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+                  include fastcgi_params;
+              }
+              
+              # Deny access to sensitive files
+              location ~ /\.ht {
+                  deny all;
+              }
+              
+              location ~ /wp-config.php {
+                  deny all;
+              }
+              
+              location ~ /readme.html {
+                  deny all;
+              }
+              
+              location ~ /license.txt {
+                  deny all;
+              }
+              
+              # Cache static files
+              location ~* \.(js|css|png|jpg|jpeg|gif|ico|svg)$ {
+                  expires 1y;
+                  add_header Cache-Control "public, immutable";
+                  access_log off;
+              }
+              
+              # Gzip compression
+              gzip on;
+              gzip_vary on;
+              gzip_min_length 1024;
+              gzip_types text/plain text/css text/xml text/javascript application/javascript application/xml+rss application/json;
+              
+              # Security
+              client_max_body_size {{ wordpress_max_upload | default('64M') }};
+          }
+        dest: "/etc/nginx/conf.d/{{ wordpress_domain | default('wordpress') }}.conf"
+        backup: yes
+      when: ansible_os_family == "RedHat"
+      notify: restart nginx
+      
+    - name: Enable WordPress site (Debian/Ubuntu)
+      file:
+        src: "/etc/nginx/sites-available/{{ wordpress_domain | default('wordpress') }}"
+        dest: "/etc/nginx/sites-enabled/{{ wordpress_domain | default('wordpress') }}"
+        state: link
+      when: ansible_os_family == "Debian"
+      notify: restart nginx
+      
+    - name: Remove default Nginx site (Debian/Ubuntu)
+      file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+      when: ansible_os_family == "Debian"
+      notify: restart nginx
+      
+    - name: Create WordPress backup script
+      copy:
+        content: |
+          #!/bin/bash
+          
+          BACKUP_DIR="{{ wordpress_backup_dir | default('/var/backups/wordpress') }}"
+          DATE=$(date +%Y%m%d_%H%M%S)
+          WP_DIR="/var/www/{{ wordpress_domain | default('wordpress') }}"
+          DB_NAME="{{ wordpress_db_name | default('wordpress') }}"
+          DB_USER="{{ wordpress_db_user | default('wordpress') }}"
+          DB_PASS="{{ wordpress_db_password }}"
+          RETENTION_DAYS="{{ wordpress_backup_retention | default('7') }}"
+          
+          # Create backup directory
+          mkdir -p "$BACKUP_DIR"
+          
+          # Backup WordPress files
+          echo "Backing up WordPress files..."
+          tar -czf "$BACKUP_DIR/wordpress_files_$DATE.tar.gz" -C "$(dirname "$WP_DIR")" "$(basename "$WP_DIR")"
+          
+          # Backup WordPress database
+          echo "Backing up WordPress database..."
+          mysqldump -u "$DB_USER" -p"$DB_PASS" "$DB_NAME" | gzip > "$BACKUP_DIR/wordpress_db_$DATE.sql.gz"
+          
+          # Remove old backups
+          find "$BACKUP_DIR" -name "wordpress_*" -mtime +$RETENTION_DAYS -delete
+          
+          echo "WordPress backup completed: $BACKUP_DIR ($(date))"
+        dest: /usr/local/bin/wordpress_backup.sh
+        owner: root
+        group: root
+        mode: '0755'
+      when: 
+        - wordpress_db_password is defined
+        - wordpress_backup_enabled | default(false)
+        
+    - name: Schedule WordPress backups
+      cron:
+        name: "WordPress backup"
+        minute: "0"
+        hour: "2"
+        job: "/usr/local/bin/wordpress_backup.sh"
+        user: root
+      when: wordpress_backup_enabled | default(false)
+      
+    - name: Restart services
+      systemd:
+        name: "{{ item }}"
+        state: restarted
+      loop:
+        - nginx
+        - php-fpm
+        
+    - name: Display WordPress installation info
+      debug:
+        msg:
+          - "WordPress deployment completed successfully!"
+          - "Site URL: {{ wordpress_url | default('http://' + (wordpress_domain | default('localhost'))) }}"
+          - "WordPress directory: /var/www/{{ wordpress_domain | default('wordpress') }}"
+          - "Database: {{ wordpress_db_name | default('wordpress') }}"
+          - "Complete setup by visiting the site URL"
+          - "Admin email will be: {{ wordpress_admin_email | default('admin@' + (wordpress_domain | default('localhost'))) }}"
+          - "Backup script: {{ '/usr/local/bin/wordpress_backup.sh' if wordpress_backup_enabled | default(false) else 'Not configured' }}"
+          
+  handlers:
+    - name: restart nginx
+      systemd:
+        name: nginx
+        state: restarted
+        
+    - name: restart php-fpm
+      systemd:
+        name: php-fpm
+        state: restarted

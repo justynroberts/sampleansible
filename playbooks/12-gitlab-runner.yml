@@ -1,0 +1,350 @@
+---
+# Playbook: GitLab Runner Setup
+# Description: Installs and registers GitLab Runner for CI/CD pipelines with Docker executor
+# Usage: ansible-playbook -i inventory 12-gitlab-runner.yml -e @vars.yml
+# Variables: gitlab_runner_registration_token, gitlab_runner_coordinator_url, gitlab_runner_description
+
+- name: GitLab Runner Setup
+  hosts: all
+  become: yes
+  gather_facts: yes
+  
+  tasks:
+    - name: Update apt cache (Debian/Ubuntu)
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+      when: ansible_os_family == "Debian"
+      
+    - name: Install dependencies (Debian/Ubuntu)
+      apt:
+        name:
+          - curl
+          - gnupg
+          - lsb-release
+          - ca-certificates
+        state: present
+      when: ansible_os_family == "Debian"
+      
+    - name: Install dependencies (RHEL/CentOS)
+      yum:
+        name:
+          - curl
+          - gnupg
+        state: present
+      when: ansible_os_family == "RedHat"
+      
+    - name: Add GitLab Runner repository (Debian/Ubuntu)
+      block:
+        - name: Add GitLab Runner GPG key
+          apt_key:
+            url: https://packages.gitlab.com/gpg.key
+            state: present
+            
+        - name: Add GitLab Runner repository
+          apt_repository:
+            repo: "deb https://packages.gitlab.com/runner/gitlab-runner/ubuntu/ {{ ansible_distribution_release }} main"
+            state: present
+      when: ansible_os_family == "Debian"
+      
+    - name: Add GitLab Runner repository (RHEL/CentOS)
+      yum_repository:
+        name: gitlab-runner
+        description: GitLab Runner
+        baseurl: https://packages.gitlab.com/runner/gitlab-runner/el/7/$basearch
+        gpgcheck: yes
+        gpgkey: https://packages.gitlab.com/gpg.key
+        enabled: yes
+      when: ansible_os_family == "RedHat"
+      
+    - name: Install GitLab Runner (Debian/Ubuntu)
+      apt:
+        name: gitlab-runner
+        state: present
+        update_cache: yes
+      when: ansible_os_family == "Debian"
+      
+    - name: Install GitLab Runner (RHEL/CentOS)
+      yum:
+        name: gitlab-runner
+        state: present
+      when: ansible_os_family == "RedHat"
+      
+    - name: Install Docker for GitLab Runner
+      include_tasks: ../03-docker-install.yml
+      vars:
+        docker_users:
+          - gitlab-runner
+      when: gitlab_runner_executor | default('docker') == 'docker'
+      
+    - name: Add gitlab-runner user to docker group
+      user:
+        name: gitlab-runner
+        groups: docker
+        append: yes
+      when: gitlab_runner_executor | default('docker') == 'docker'
+      
+    - name: Create GitLab Runner config directory
+      file:
+        path: /etc/gitlab-runner
+        state: directory
+        owner: gitlab-runner
+        group: gitlab-runner
+        mode: '0755'
+        
+    - name: Check if runner is already registered
+      command: gitlab-runner list
+      register: runner_list
+      changed_when: false
+      failed_when: false
+      become_user: gitlab-runner
+      
+    - name: Register GitLab Runner
+      command: >
+        gitlab-runner register
+        --non-interactive
+        --url="{{ gitlab_runner_coordinator_url }}"
+        --registration-token="{{ gitlab_runner_registration_token }}"
+        --executor="{{ gitlab_runner_executor | default('docker') }}"
+        --docker-image="{{ gitlab_runner_docker_image | default('alpine:latest') }}"
+        --description="{{ gitlab_runner_description | default(ansible_hostname + '-runner') }}"
+        --tag-list="{{ gitlab_runner_tags | default('docker,linux') }}"
+        --run-untagged="{{ gitlab_runner_run_untagged | default('true') }}"
+        --locked="{{ gitlab_runner_locked | default('false') }}"
+        --access-level="{{ gitlab_runner_access_level | default('not_protected') }}"
+      become_user: gitlab-runner
+      when: 
+        - gitlab_runner_registration_token is defined
+        - gitlab_runner_coordinator_url is defined
+        - gitlab_runner_description | default(ansible_hostname + '-runner') not in runner_list.stdout
+        
+    - name: Configure GitLab Runner
+      copy:
+        content: |
+          concurrent = {{ gitlab_runner_concurrent | default('1') }}
+          check_interval = {{ gitlab_runner_check_interval | default('0') }}
+          log_level = "{{ gitlab_runner_log_level | default('info') }}"
+          
+          [session_server]
+            session_timeout = 1800
+          
+          [[runners]]
+            name = "{{ gitlab_runner_description | default(ansible_hostname + '-runner') }}"
+            url = "{{ gitlab_runner_coordinator_url }}"
+            token = "__TOKEN_PLACEHOLDER__"
+            executor = "{{ gitlab_runner_executor | default('docker') }}"
+            
+            [runners.docker]
+              tls_verify = false
+              image = "{{ gitlab_runner_docker_image | default('alpine:latest') }}"
+              privileged = {{ gitlab_runner_privileged | default('false') }}
+              disable_entrypoint_overwrite = false
+              oom_kill_disable = false
+              disable_cache = false
+              volumes = ["/cache", "/var/run/docker.sock:/var/run/docker.sock:rw"]
+              shm_size = 0
+              
+            [runners.cache]
+              Type = "s3"
+              Shared = false
+              
+            [runners.cache.s3]
+            
+            [runners.cache.gcs]
+        dest: /etc/gitlab-runner/config.toml.template
+        owner: gitlab-runner
+        group: gitlab-runner
+        mode: '0600'
+        
+    - name: Create GitLab Runner monitoring script
+      copy:
+        content: |
+          #!/bin/bash
+          
+          echo "=== GitLab Runner Status ==="
+          if systemctl is-active --quiet gitlab-runner; then
+              echo "GitLab Runner service: Running"
+          else
+              echo "GitLab Runner service: Stopped"
+              exit 1
+          fi
+          
+          echo ""
+          echo "=== Registered Runners ==="
+          sudo -u gitlab-runner gitlab-runner list
+          
+          echo ""
+          echo "=== Runner Processes ==="
+          ps aux | grep gitlab-runner | grep -v grep
+          
+          echo ""
+          echo "=== Recent Logs ==="
+          journalctl -u gitlab-runner --lines=20 --no-pager
+          
+          echo ""
+          echo "=== Docker Status (if using Docker executor) ==="
+          if command -v docker &> /dev/null; then
+              docker info --format "{{.ServerVersion}}"
+              echo "Running containers: $(docker ps -q | wc -l)"
+              echo "Total containers: $(docker ps -aq | wc -l)"
+              echo "Images: $(docker images -q | wc -l)"
+          fi
+          
+          echo ""
+          echo "=== Disk Usage ==="
+          df -h /var/lib/docker 2>/dev/null || df -h /
+          
+          echo ""
+          echo "=== System Load ==="
+          uptime
+          free -h
+        dest: /usr/local/bin/gitlab_runner_monitor.sh
+        owner: root
+        group: root
+        mode: '0755'
+        
+    - name: Create GitLab Runner maintenance script
+      copy:
+        content: |
+          #!/bin/bash
+          
+          echo "=== GitLab Runner Maintenance ==="
+          echo "Starting maintenance at $(date)"
+          
+          # Clean up old Docker containers and images if using Docker executor
+          if command -v docker &> /dev/null && id -nG gitlab-runner | grep -qw docker; then
+              echo ""
+              echo "=== Docker Cleanup ==="
+              
+              # Remove stopped containers
+              stopped_containers=$(docker ps -aq --filter "status=exited")
+              if [ ! -z "$stopped_containers" ]; then
+                  echo "Removing stopped containers..."
+                  docker rm $stopped_containers
+              fi
+              
+              # Remove dangling images
+              dangling_images=$(docker images -f "dangling=true" -q)
+              if [ ! -z "$dangling_images" ]; then
+                  echo "Removing dangling images..."
+                  docker rmi $dangling_images
+              fi
+              
+              # Remove unused volumes
+              echo "Removing unused volumes..."
+              docker volume prune -f
+              
+              # Remove build cache
+              echo "Removing build cache..."
+              docker builder prune -f
+              
+              echo "Docker cleanup completed"
+          fi
+          
+          # Clean up GitLab Runner logs
+          echo ""
+          echo "=== Log Cleanup ==="
+          journalctl --vacuum-time=7d --unit=gitlab-runner
+          
+          # Check runner configuration
+          echo ""
+          echo "=== Configuration Check ==="
+          sudo -u gitlab-runner gitlab-runner verify
+          
+          echo ""
+          echo "Maintenance completed at $(date)"
+        dest: /usr/local/bin/gitlab_runner_maintenance.sh
+        owner: root
+        group: root
+        mode: '0755'
+        
+    - name: Schedule GitLab Runner maintenance
+      cron:
+        name: "GitLab Runner maintenance"
+        minute: "0"
+        hour: "2"
+        weekday: "0"
+        job: "/usr/local/bin/gitlab_runner_maintenance.sh"
+        user: root
+      when: gitlab_runner_maintenance_enabled | default(true)
+      
+    - name: Create GitLab Runner systemd override
+      copy:
+        content: |
+          [Service]
+          # Restart the runner if it stops unexpectedly
+          Restart=always
+          RestartSec=5
+          
+          # Limit resources
+          LimitNOFILE=65535
+          LimitNPROC=65535
+          
+          # Security
+          NoNewPrivileges=true
+          PrivateTmp=true
+        dest: /etc/systemd/system/gitlab-runner.service.d/override.conf
+      notify:
+        - reload systemd
+        - restart gitlab-runner
+        
+    - name: Create systemd override directory
+      file:
+        path: /etc/systemd/system/gitlab-runner.service.d
+        state: directory
+        
+    - name: Configure logrotate for GitLab Runner
+      copy:
+        content: |
+          /var/log/gitlab-runner/*.log {
+              daily
+              rotate 30
+              compress
+              delaycompress
+              missingok
+              notifempty
+              create 644 gitlab-runner gitlab-runner
+              postrotate
+                  systemctl reload gitlab-runner || true
+              endscript
+          }
+        dest: /etc/logrotate.d/gitlab-runner
+        
+    - name: Start and enable GitLab Runner service
+      systemd:
+        name: gitlab-runner
+        state: started
+        enabled: yes
+        daemon_reload: yes
+        
+    - name: Wait for GitLab Runner to start
+      pause:
+        seconds: 10
+        
+    - name: Verify GitLab Runner installation
+      command: gitlab-runner --version
+      register: gitlab_runner_version
+      changed_when: false
+      become_user: gitlab-runner
+      
+    - name: Display GitLab Runner information
+      debug:
+        msg:
+          - "GitLab Runner installation completed successfully"
+          - "Version: {{ gitlab_runner_version.stdout_lines[0] if gitlab_runner_version.stdout_lines else 'Unknown' }}"
+          - "Executor: {{ gitlab_runner_executor | default('docker') }}"
+          - "Description: {{ gitlab_runner_description | default(ansible_hostname + '-runner') }}"
+          - "Monitor runner: /usr/local/bin/gitlab_runner_monitor.sh"
+          - "Maintenance script: /usr/local/bin/gitlab_runner_maintenance.sh"
+          - "List runners: sudo -u gitlab-runner gitlab-runner list"
+          - "Check logs: journalctl -u gitlab-runner -f"
+          
+  handlers:
+    - name: reload systemd
+      systemd:
+        daemon_reload: yes
+        
+    - name: restart gitlab-runner
+      systemd:
+        name: gitlab-runner
+        state: restarted

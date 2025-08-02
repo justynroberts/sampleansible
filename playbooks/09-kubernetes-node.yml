@@ -1,0 +1,248 @@
+---
+# Playbook: Kubernetes Node Preparation
+# Description: Prepares nodes for Kubernetes cluster deployment using kubeadm
+# Usage: ansible-playbook -i inventory 09-kubernetes-node.yml -e @vars.yml
+# Variables: kubernetes_version, pod_network_cidr
+
+- name: Kubernetes Node Preparation
+  hosts: all
+  become: yes
+  gather_facts: yes
+  
+  tasks:
+    - name: Update system packages
+      apt:
+        upgrade: safe
+        update_cache: yes
+      when: ansible_os_family == "Debian"
+      
+    - name: Update system packages (RHEL/CentOS)
+      yum:
+        name: '*'
+        state: latest
+      when: ansible_os_family == "RedHat"
+      
+    - name: Install required packages (Debian/Ubuntu)
+      apt:
+        name:
+          - apt-transport-https
+          - ca-certificates
+          - curl
+          - gnupg
+          - lsb-release
+        state: present
+      when: ansible_os_family == "Debian"
+      
+    - name: Install required packages (RHEL/CentOS)
+      yum:
+        name:
+          - curl
+          - gnupg
+        state: present
+      when: ansible_os_family == "RedHat"
+      
+    - name: Disable swap
+      shell: |
+        swapoff -a
+        sed -i '/ swap / s/^\(.*\)$/#\1/g' /etc/fstab
+      
+    - name: Load required kernel modules
+      modprobe:
+        name: "{{ item }}"
+        state: present
+      loop:
+        - overlay
+        - br_netfilter
+        
+    - name: Ensure kernel modules load on boot
+      copy:
+        content: |
+          overlay
+          br_netfilter
+        dest: /etc/modules-load.d/k8s.conf
+        
+    - name: Set sysctl parameters for Kubernetes
+      sysctl:
+        name: "{{ item.name }}"
+        value: "{{ item.value }}"
+        sysctl_set: yes
+        state: present
+        reload: yes
+      loop:
+        - { name: net.bridge.bridge-nf-call-iptables, value: 1 }
+        - { name: net.bridge.bridge-nf-call-ip6tables, value: 1 }
+        - { name: net.ipv4.ip_forward, value: 1 }
+        
+    - name: Install containerd (Debian/Ubuntu)
+      block:
+        - name: Add Docker GPG key
+          apt_key:
+            url: https://download.docker.com/linux/ubuntu/gpg
+            state: present
+            
+        - name: Add Docker repository
+          apt_repository:
+            repo: "deb [arch=amd64] https://download.docker.com/linux/ubuntu {{ ansible_distribution_release }} stable"
+            state: present
+            
+        - name: Install containerd
+          apt:
+            name: containerd.io
+            state: present
+            update_cache: yes
+      when: ansible_os_family == "Debian"
+      
+    - name: Install containerd (RHEL/CentOS)
+      block:
+        - name: Add Docker repository
+          yum_repository:
+            name: docker-ce
+            description: Docker CE Stable
+            baseurl: https://download.docker.com/linux/centos/7/$basearch/stable
+            gpgcheck: yes
+            gpgkey: https://download.docker.com/linux/centos/gpg
+            enabled: yes
+            
+        - name: Install containerd
+          yum:
+            name: containerd.io
+            state: present
+      when: ansible_os_family == "RedHat"
+      
+    - name: Configure containerd
+      block:
+        - name: Create containerd config directory
+          file:
+            path: /etc/containerd
+            state: directory
+            
+        - name: Generate default containerd config
+          shell: containerd config default > /etc/containerd/config.toml
+          
+        - name: Configure containerd to use systemd cgroup driver
+          lineinfile:
+            path: /etc/containerd/config.toml
+            regexp: '^\s*SystemdCgroup\s*='
+            line: '            SystemdCgroup = true'
+            
+    - name: Start and enable containerd
+      systemd:
+        name: containerd
+        state: started
+        enabled: yes
+        daemon_reload: yes
+        
+    - name: Add Kubernetes apt key (Debian/Ubuntu)
+      apt_key:
+        url: https://packages.cloud.google.com/apt/doc/apt-key.gpg
+        state: present
+      when: ansible_os_family == "Debian"
+      
+    - name: Add Kubernetes repository (Debian/Ubuntu)
+      apt_repository:
+        repo: "deb https://apt.kubernetes.io/ kubernetes-xenial main"
+        state: present
+      when: ansible_os_family == "Debian"
+      
+    - name: Add Kubernetes repository (RHEL/CentOS)
+      yum_repository:
+        name: kubernetes
+        description: Kubernetes
+        baseurl: https://packages.cloud.google.com/yum/repos/kubernetes-el7-x86_64
+        gpgcheck: yes
+        gpgkey: 
+          - https://packages.cloud.google.com/yum/doc/yum-key.gpg
+          - https://packages.cloud.google.com/yum/doc/rpm-package-key.gpg
+        enabled: yes
+      when: ansible_os_family == "RedHat"
+      
+    - name: Install Kubernetes packages (Debian/Ubuntu)
+      apt:
+        name:
+          - "kubelet={{ kubernetes_version | default('1.25.0') }}-00"
+          - "kubeadm={{ kubernetes_version | default('1.25.0') }}-00"
+          - "kubectl={{ kubernetes_version | default('1.25.0') }}-00"
+        state: present
+        update_cache: yes
+      when: ansible_os_family == "Debian"
+      
+    - name: Install Kubernetes packages (RHEL/CentOS)
+      yum:
+        name:
+          - "kubelet-{{ kubernetes_version | default('1.25.0') }}"
+          - "kubeadm-{{ kubernetes_version | default('1.25.0') }}"
+          - "kubectl-{{ kubernetes_version | default('1.25.0') }}"
+        state: present
+        allow_downgrade: yes
+      when: ansible_os_family == "RedHat"
+      
+    - name: Hold Kubernetes packages (Debian/Ubuntu)
+      dpkg_selections:
+        name: "{{ item }}"
+        selection: hold
+      loop:
+        - kubelet
+        - kubeadm
+        - kubectl
+      when: ansible_os_family == "Debian"
+      
+    - name: Start and enable kubelet
+      systemd:
+        name: kubelet
+        enabled: yes
+        state: started
+        
+    - name: Create kubeadm config file for master nodes
+      copy:
+        content: |
+          apiVersion: kubeadm.k8s.io/v1beta3
+          kind: InitConfiguration
+          localAPIEndpoint:
+            advertiseAddress: {{ ansible_default_ipv4.address }}
+            bindPort: 6443
+          ---
+          apiVersion: kubeadm.k8s.io/v1beta3
+          kind: ClusterConfiguration
+          kubernetesVersion: {{ kubernetes_version | default('v1.25.0') }}
+          controlPlaneEndpoint: {{ ansible_default_ipv4.address }}:6443
+          networking:
+            serviceSubnet: 10.96.0.0/12
+            podSubnet: {{ pod_network_cidr | default('10.244.0.0/16') }}
+          ---
+          apiVersion: kubelet.config.k8s.io/v1beta1
+          kind: KubeletConfiguration
+          cgroupDriver: systemd
+        dest: /etc/kubernetes/kubeadm-config.yaml
+        owner: root
+        group: root
+        mode: '0600'
+      when: kubernetes_role == "master"
+      
+    - name: Display next steps for master node
+      debug:
+        msg:
+          - "Kubernetes node preparation complete!"
+          - "For master node initialization, run:"
+          - "  sudo kubeadm init --config=/etc/kubernetes/kubeadm-config.yaml"
+          - "  mkdir -p $HOME/.kube"
+          - "  sudo cp -i /etc/kubernetes/admin.conf $HOME/.kube/config"
+          - "  sudo chown $(id -u):$(id -g) $HOME/.kube/config"
+          - "Then install a pod network add-on (e.g., Flannel, Calico)"
+      when: kubernetes_role == "master"
+      
+    - name: Display next steps for worker nodes
+      debug:
+        msg:
+          - "Kubernetes node preparation complete!"
+          - "To join this node to the cluster, run the kubeadm join command"
+          - "provided by the master node after initialization"
+      when: kubernetes_role == "worker"
+      
+    - name: Display general next steps
+      debug:
+        msg:
+          - "Kubernetes node preparation complete!"
+          - "Next steps depend on whether this is a master or worker node"
+          - "For master: Initialize cluster with kubeadm init"
+          - "For worker: Join cluster with kubeadm join"
+      when: kubernetes_role is not defined

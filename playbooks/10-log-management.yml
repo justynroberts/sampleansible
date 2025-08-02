@@ -1,0 +1,330 @@
+---
+# Playbook: Log Management System
+# Description: Configures centralized logging with rsyslog, log rotation, and monitoring
+# Usage: ansible-playbook -i inventory 10-log-management.yml -e @vars.yml
+# Variables: log_server, log_retention_days, centralized_logging_enabled
+
+- name: Log Management System
+  hosts: all
+  become: yes
+  gather_facts: yes
+  
+  tasks:
+    - name: Install logging packages (Debian/Ubuntu)
+      apt:
+        name:
+          - rsyslog
+          - logrotate
+          - logwatch
+        state: present
+      when: ansible_os_family == "Debian"
+      
+    - name: Install logging packages (RHEL/CentOS)
+      yum:
+        name:
+          - rsyslog
+          - logrotate
+          - logwatch
+        state: present
+      when: ansible_os_family == "RedHat"
+      
+    - name: Configure rsyslog for centralized logging
+      copy:
+        content: |
+          # Custom logging configuration
+          
+          # Log all messages to central server if configured
+          {% if centralized_logging_enabled | default(false) and log_server is defined %}
+          *.* @@{{ log_server }}:{{ log_port | default('514') }}
+          {% endif %}
+          
+          # Local logging rules
+          # Separate auth logs
+          auth,authpriv.*                 /var/log/auth.log
+          
+          # Separate mail logs
+          mail.*                          /var/log/mail.log
+          
+          # Separate cron logs
+          cron.*                          /var/log/cron.log
+          
+          # Kernel messages
+          kern.*                          /var/log/kern.log
+          
+          # System messages
+          *.info;mail.none;authpriv.none;cron.none  /var/log/messages
+          
+          # Emergency messages to all users
+          *.emerg                         :omusrmsg:*
+          
+          # High-priority messages to console
+          *.alert                         /dev/console
+          
+          # Application-specific logs
+          local0.*                        /var/log/application.log
+          local1.*                        /var/log/security.log
+          local2.*                        /var/log/performance.log
+        dest: /etc/rsyslog.d/50-custom.conf
+        backup: yes
+      notify: restart rsyslog
+      
+    - name: Configure log rotation
+      copy:
+        content: |
+          # Custom log rotation configuration
+          
+          /var/log/auth.log {
+              weekly
+              rotate {{ log_retention_days | default('30') }}
+              compress
+              delaycompress
+              missingok
+              notifempty
+              create 644 syslog adm
+              postrotate
+                  invoke-rc.d rsyslog rotate > /dev/null 2>&1 || true
+              endscript
+          }
+          
+          /var/log/mail.log {
+              weekly
+              rotate {{ log_retention_days | default('30') }}
+              compress
+              delaycompress
+              missingok
+              notifempty
+              create 644 syslog adm
+              postrotate
+                  invoke-rc.d rsyslog rotate > /dev/null 2>&1 || true
+              endscript
+          }
+          
+          /var/log/cron.log {
+              weekly
+              rotate {{ log_retention_days | default('30') }}
+              compress
+              delaycompress
+              missingok
+              notifempty
+              create 644 syslog adm
+              postrotate
+                  invoke-rc.d rsyslog rotate > /dev/null 2>&1 || true
+              endscript
+          }
+          
+          /var/log/application.log {
+              daily
+              rotate {{ log_retention_days | default('30') }}
+              compress
+              delaycompress
+              missingok
+              notifempty
+              create 644 syslog adm
+              postrotate
+                  invoke-rc.d rsyslog rotate > /dev/null 2>&1 || true
+              endscript
+          }
+          
+          /var/log/security.log {
+              daily
+              rotate {{ log_retention_days | default('30') }}
+              compress
+              delaycompress
+              missingok
+              notifempty
+              create 644 root root
+              postrotate
+                  invoke-rc.d rsyslog rotate > /dev/null 2>&1 || true
+              endscript
+          }
+        dest: /etc/logrotate.d/custom-logs
+        
+    - name: Configure logwatch
+      copy:
+        content: |
+          LogDir = /var/log
+          MailTo = {{ logwatch_email | default('root@localhost') }}
+          MailFrom = Logwatch <{{ ansible_hostname }}@{{ ansible_domain | default('localhost') }}>
+          Print = Yes
+          Save = /var/cache/logwatch
+          Range = yesterday
+          Detail = Med
+          Service = All
+          Service = "-zz-network"
+          Service = "-zz-sys"
+          mailer = "/usr/sbin/sendmail -t"
+        dest: /etc/logwatch/conf/logwatch.conf
+        backup: yes
+        
+    - name: Create log monitoring script
+      copy:
+        content: |
+          #!/bin/bash
+          
+          LOG_DIR="/var/log"
+          ALERT_EMAIL="{{ alert_email | default('root@localhost') }}"
+          MAX_LOG_SIZE="{{ max_log_size_mb | default('100') }}"
+          
+          # Function to send alerts
+          send_alert() {
+              local subject="$1"
+              local message="$2"
+              echo "$message" | mail -s "$subject" "$ALERT_EMAIL" 2>/dev/null || echo "$subject: $message"
+          }
+          
+          # Check log file sizes
+          echo "=== Log File Size Check ==="
+          find "$LOG_DIR" -name "*.log" -type f -exec ls -lh {} \; | while read -r line; do
+              size=$(echo "$line" | awk '{print $5}' | sed 's/M//')
+              file=$(echo "$line" | awk '{print $9}')
+              
+              if [[ "$size" =~ ^[0-9]+$ ]] && [ "$size" -gt "$MAX_LOG_SIZE" ]; then
+                  send_alert "Large log file detected on $(hostname)" "Log file $file is ${size}M, exceeding ${MAX_LOG_SIZE}M threshold"
+              fi
+          done
+          
+          # Check for recent errors
+          echo "=== Recent Error Check ==="
+          if [ -f "/var/log/messages" ]; then
+              error_count=$(grep -i error /var/log/messages | tail -100 | wc -l)
+              if [ "$error_count" -gt 10 ]; then
+                  send_alert "High error count on $(hostname)" "Found $error_count recent errors in system logs"
+              fi
+          fi
+          
+          # Check disk space for log directory
+          echo "=== Log Directory Disk Usage ==="
+          usage=$(df "$LOG_DIR" | tail -1 | awk '{print $5}' | sed 's/%//')
+          if [ "$usage" -gt 80 ]; then
+              send_alert "Log directory disk usage high on $(hostname)" "Log directory is ${usage}% full"
+          fi
+          
+          # Check if rsyslog is running
+          echo "=== Service Status Check ==="
+          if ! systemctl is-active --quiet rsyslog; then
+              send_alert "Rsyslog service down on $(hostname)" "Rsyslog service is not running"
+          fi
+          
+          echo "Log monitoring check completed at $(date)"
+        dest: /usr/local/bin/log_monitor.sh
+        owner: root
+        group: root
+        mode: '0755'
+        
+    - name: Create log analysis script
+      copy:
+        content: |
+          #!/bin/bash
+          
+          LOG_FILE="${1:-/var/log/messages}"
+          LINES="${2:-100}"
+          
+          if [ ! -f "$LOG_FILE" ]; then
+              echo "Log file $LOG_FILE not found"
+              exit 1
+          fi
+          
+          echo "=== Log Analysis for $LOG_FILE ==="
+          echo "=== Last $LINES lines ==="
+          tail -n "$LINES" "$LOG_FILE"
+          echo ""
+          
+          echo "=== Error Summary ==="
+          grep -i error "$LOG_FILE" | tail -20
+          echo ""
+          
+          echo "=== Warning Summary ==="
+          grep -i warning "$LOG_FILE" | tail -20
+          echo ""
+          
+          echo "=== Most Active IPs (from auth.log) ==="
+          if [ -f "/var/log/auth.log" ]; then
+              grep "Failed password" /var/log/auth.log | awk '{print $11}' | sort | uniq -c | sort -nr | head -10
+          fi
+          echo ""
+          
+          echo "=== System Load Information ==="
+          uptime
+          echo ""
+          
+          echo "=== Disk Usage ==="
+          df -h
+          echo ""
+          
+          echo "=== Memory Usage ==="
+          free -h
+        dest: /usr/local/bin/log_analyze.sh
+        owner: root
+        group: root
+        mode: '0755'
+        
+    - name: Schedule log monitoring
+      cron:
+        name: "Log monitoring"
+        minute: "0"
+        hour: "*/6"
+        job: "/usr/local/bin/log_monitor.sh"
+        user: root
+      when: log_monitoring_enabled | default(true)
+      
+    - name: Schedule daily log analysis
+      cron:
+        name: "Daily log analysis"
+        minute: "30"
+        hour: "1"
+        job: "/usr/local/bin/log_analyze.sh /var/log/messages 500 > /var/log/daily-analysis.log"
+        user: root
+      when: log_analysis_enabled | default(true)
+      
+    - name: Start and enable rsyslog
+      systemd:
+        name: rsyslog
+        state: started
+        enabled: yes
+        
+    - name: Create log directory structure
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: syslog
+        group: adm
+        mode: '0755'
+      loop:
+        - /var/log/applications
+        - /var/log/security
+        - /var/log/performance
+      when: ansible_os_family == "Debian"
+      
+    - name: Create log directory structure (RHEL/CentOS)
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+      loop:
+        - /var/log/applications
+        - /var/log/security
+        - /var/log/performance
+      when: ansible_os_family == "RedHat"
+      
+    - name: Test log rotation
+      command: logrotate -f /etc/logrotate.conf
+      changed_when: false
+      failed_when: false
+      
+    - name: Display log management information
+      debug:
+        msg:
+          - "Log management system configured successfully"
+          - "Central logging: {{ 'Enabled' if centralized_logging_enabled | default(false) else 'Disabled' }}"
+          - "Log retention: {{ log_retention_days | default('30') }} days"
+          - "Monitor logs: /usr/local/bin/log_monitor.sh"
+          - "Analyze logs: /usr/local/bin/log_analyze.sh [logfile] [lines]"
+          - "View logwatch: logwatch --detail Med --range yesterday"
+          
+  handlers:
+    - name: restart rsyslog
+      systemd:
+        name: rsyslog
+        state: restarted

@@ -1,0 +1,194 @@
+---
+# Playbook: Nginx Web Server Setup
+# Description: Sets up Nginx web server with SSL/TLS support and basic configuration
+# Usage: ansible-playbook -i inventory 04-nginx-webserver.yml -e @vars.yml
+# Variables: server_name, ssl_cert_path, ssl_key_path (optional)
+
+- name: Nginx Web Server Setup
+  hosts: all
+  become: yes
+  gather_facts: yes
+  
+  tasks:
+    - name: Update apt cache (Debian/Ubuntu)
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+      when: ansible_os_family == "Debian"
+      
+    - name: Install Nginx (Debian/Ubuntu)
+      apt:
+        name: nginx
+        state: present
+      when: ansible_os_family == "Debian"
+      
+    - name: Install Nginx (RHEL/CentOS)
+      yum:
+        name: nginx
+        state: present
+      when: ansible_os_family == "RedHat"
+      
+    - name: Start and enable Nginx service
+      systemd:
+        name: nginx
+        state: started
+        enabled: yes
+        
+    - name: Create web root directory
+      file:
+        path: "/var/www/{{ server_name | default('html') }}"
+        state: directory
+        owner: www-data
+        group: www-data
+        mode: '0755'
+      when: ansible_os_family == "Debian"
+      
+    - name: Create web root directory (RHEL/CentOS)
+      file:
+        path: "/var/www/{{ server_name | default('html') }}"
+        state: directory
+        owner: nginx
+        group: nginx
+        mode: '0755'
+      when: ansible_os_family == "RedHat"
+      
+    - name: Create default index.html
+      copy:
+        content: |
+          <!DOCTYPE html>
+          <html>
+          <head>
+              <title>Welcome to {{ server_name | default(ansible_hostname) }}</title>
+          </head>
+          <body>
+              <h1>Welcome to {{ server_name | default(ansible_hostname) }}</h1>
+              <p>This server is running Nginx and is ready to serve content.</p>
+              <p>Server: {{ ansible_hostname }}</p>
+              <p>IP: {{ ansible_default_ipv4.address }}</p>
+          </body>
+          </html>
+        dest: "/var/www/{{ server_name | default('html') }}/index.html"
+        owner: www-data
+        group: www-data
+        mode: '0644'
+      when: ansible_os_family == "Debian"
+      
+    - name: Create default index.html (RHEL/CentOS)
+      copy:
+        content: |
+          <!DOCTYPE html>
+          <html>
+          <head>
+              <title>Welcome to {{ server_name | default(ansible_hostname) }}</title>
+          </head>
+          <body>
+              <h1>Welcome to {{ server_name | default(ansible_hostname) }}</h1>
+              <p>This server is running Nginx and is ready to serve content.</p>
+              <p>Server: {{ ansible_hostname }}</p>
+              <p>IP: {{ ansible_default_ipv4.address }}</p>
+          </body>
+          </html>
+        dest: "/var/www/{{ server_name | default('html') }}/index.html"
+        owner: nginx
+        group: nginx
+        mode: '0644'
+      when: ansible_os_family == "RedHat"
+      
+    - name: Create Nginx site configuration
+      copy:
+        content: |
+          server {
+              listen 80;
+              server_name {{ server_name | default('_') }};
+              root /var/www/{{ server_name | default('html') }};
+              index index.html index.htm;
+              
+              location / {
+                  try_files $uri $uri/ =404;
+              }
+              
+              # Security headers
+              add_header X-Frame-Options "SAMEORIGIN" always;
+              add_header X-XSS-Protection "1; mode=block" always;
+              add_header X-Content-Type-Options "nosniff" always;
+              add_header Referrer-Policy "no-referrer-when-downgrade" always;
+              add_header Content-Security-Policy "default-src 'self' http: https: data: blob: 'unsafe-inline'" always;
+              
+              # Gzip compression
+              gzip on;
+              gzip_vary on;
+              gzip_min_length 1024;
+              gzip_types text/plain text/css text/xml text/javascript application/javascript application/xml+rss application/json;
+          }
+        dest: "/etc/nginx/sites-available/{{ server_name | default('default') }}"
+        backup: yes
+      when: ansible_os_family == "Debian"
+      notify: restart nginx
+      
+    - name: Create Nginx site configuration (RHEL/CentOS)
+      copy:
+        content: |
+          server {
+              listen 80;
+              server_name {{ server_name | default('_') }};
+              root /var/www/{{ server_name | default('html') }};
+              index index.html index.htm;
+              
+              location / {
+                  try_files $uri $uri/ =404;
+              }
+              
+              # Security headers
+              add_header X-Frame-Options "SAMEORIGIN" always;
+              add_header X-XSS-Protection "1; mode=block" always;
+              add_header X-Content-Type-Options "nosniff" always;
+              add_header Referrer-Policy "no-referrer-when-downgrade" always;
+              add_header Content-Security-Policy "default-src 'self' http: https: data: blob: 'unsafe-inline'" always;
+              
+              # Gzip compression
+              gzip on;
+              gzip_vary on;
+              gzip_min_length 1024;
+              gzip_types text/plain text/css text/xml text/javascript application/javascript application/xml+rss application/json;
+          }
+        dest: "/etc/nginx/conf.d/{{ server_name | default('default') }}.conf"
+        backup: yes
+      when: ansible_os_family == "RedHat"
+      notify: restart nginx
+      
+    - name: Enable site (Debian/Ubuntu)
+      file:
+        src: "/etc/nginx/sites-available/{{ server_name | default('default') }}"
+        dest: "/etc/nginx/sites-enabled/{{ server_name | default('default') }}"
+        state: link
+      when: ansible_os_family == "Debian"
+      notify: restart nginx
+      
+    - name: Remove default Nginx site (Debian/Ubuntu)
+      file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+      when: 
+        - ansible_os_family == "Debian"
+        - server_name is defined
+      notify: restart nginx
+      
+    - name: Test Nginx configuration
+      command: nginx -t
+      register: nginx_test
+      changed_when: false
+      
+    - name: Display Nginx test result
+      debug:
+        msg: "{{ nginx_test.stderr }}"
+        
+    - name: Ensure Nginx is running
+      systemd:
+        name: nginx
+        state: started
+        
+  handlers:
+    - name: restart nginx
+      systemd:
+        name: nginx
+        state: restarted

@@ -1,0 +1,371 @@
+---
+# Playbook: Redis Cache Server Setup
+# Description: Sets up Redis cache server with persistence, performance tuning, and monitoring
+# Usage: ansible-playbook -i inventory 11-redis-cache.yml -e @vars.yml
+# Variables: redis_password, redis_maxmemory, redis_bind_address
+
+- name: Redis Cache Server Setup
+  hosts: all
+  become: yes
+  gather_facts: yes
+  
+  tasks:
+    - name: Update apt cache (Debian/Ubuntu)
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+      when: ansible_os_family == "Debian"
+      
+    - name: Install Redis (Debian/Ubuntu)
+      apt:
+        name:
+          - redis-server
+          - redis-tools
+        state: present
+      when: ansible_os_family == "Debian"
+      
+    - name: Install Redis (RHEL/CentOS)
+      yum:
+        name:
+          - redis
+        state: present
+      when: ansible_os_family == "RedHat"
+      
+    - name: Create Redis user
+      user:
+        name: redis
+        shell: /bin/false
+        home: /var/lib/redis
+        createhome: yes
+        system: yes
+      when: ansible_os_family == "RedHat"
+      
+    - name: Create Redis directories
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: redis
+        group: redis
+        mode: '0755'
+      loop:
+        - /var/lib/redis
+        - /var/log/redis
+        - /etc/redis
+        
+    - name: Configure Redis
+      copy:
+        content: |
+          # Redis Configuration
+          
+          # Network
+          bind {{ redis_bind_address | default('127.0.0.1') }}
+          port 6379
+          timeout 0
+          keepalive 60
+          
+          # General
+          daemonize yes
+          supervised systemd
+          pidfile /var/run/redis/redis-server.pid
+          loglevel notice
+          logfile /var/log/redis/redis-server.log
+          databases 16
+          
+          # Security
+          {% if redis_password is defined %}
+          requirepass {{ redis_password }}
+          {% endif %}
+          
+          # Memory Management
+          maxmemory {{ redis_maxmemory | default('1gb') }}
+          maxmemory-policy {{ redis_maxmemory_policy | default('allkeys-lru') }}
+          
+          # Persistence - RDB
+          save 900 1
+          save 300 10
+          save 60 10000
+          
+          stop-writes-on-bgsave-error yes
+          rdbcompression yes
+          rdbchecksum yes
+          dbfilename dump.rdb
+          dir /var/lib/redis
+          
+          # Persistence - AOF
+          appendonly {{ redis_appendonly | default('yes') }}
+          appendfilename "appendonly.aof"
+          appendfsync everysec
+          no-appendfsync-on-rewrite no
+          auto-aof-rewrite-percentage 100
+          auto-aof-rewrite-min-size 64mb
+          aof-load-truncated yes
+          
+          # Slow Log
+          slowlog-log-slower-than 10000
+          slowlog-max-len 128
+          
+          # Client Output Buffer Limits
+          client-output-buffer-limit normal 0 0 0
+          client-output-buffer-limit replica 256mb 64mb 60
+          client-output-buffer-limit pubsub 32mb 8mb 60
+          
+          # Advanced
+          hash-max-ziplist-entries 512
+          hash-max-ziplist-value 64
+          list-max-ziplist-size -2
+          list-compress-depth 0
+          set-max-intset-entries 512
+          zset-max-ziplist-entries 128
+          zset-max-ziplist-value 64
+          hll-sparse-max-bytes 3000
+          
+          # Active Rehashing
+          activerehashing yes
+          
+          # Hz
+          hz 10
+          
+          # Latency Monitoring
+          latency-monitor-threshold 0
+        dest: /etc/redis/redis.conf
+        owner: redis
+        group: redis
+        mode: '0640'
+        backup: yes
+      notify: restart redis
+      
+    - name: Create Redis systemd service (RHEL/CentOS)
+      copy:
+        content: |
+          [Unit]
+          Description=Advanced key-value store
+          After=network.target
+          Documentation=http://redis.io/documentation, man:redis-server(1)
+          
+          [Service]
+          Type=notify
+          ExecStart=/usr/bin/redis-server /etc/redis/redis.conf
+          ExecReload=/bin/kill -USR2 $MAINPID
+          TimeoutStopSec=0
+          Restart=always
+          User=redis
+          Group=redis
+          RuntimeDirectory=redis
+          RuntimeDirectoryMode=0755
+          
+          UMask=007
+          PrivateTmp=yes
+          LimitNOFILE=65535
+          PrivateDevices=yes
+          ProtectHome=yes
+          ReadOnlyDirectories=/
+          ReadWriteDirectories=-/var/lib/redis
+          ReadWriteDirectories=-/var/log/redis
+          ReadWriteDirectories=-/var/run/redis
+          
+          NoNewPrivileges=true
+          CapabilityBoundingSet=CAP_SETGID CAP_SETUID CAP_SYS_RESOURCE
+          MemoryDenyWriteExecute=true
+          ProtectKernelModules=true
+          ProtectKernelTunables=true
+          ProtectControlGroups=true
+          RestrictRealtime=true
+          RestrictNamespaces=true
+          RestrictSUIDSGID=true
+          
+          [Install]
+          WantedBy=multi-user.target
+        dest: /etc/systemd/system/redis.service
+      when: ansible_os_family == "RedHat"
+      notify:
+        - reload systemd
+        - restart redis
+        
+    - name: Configure Redis systemd overrides (Debian/Ubuntu)
+      copy:
+        content: |
+          [Service]
+          ExecStart=
+          ExecStart=/usr/bin/redis-server /etc/redis/redis.conf
+          TimeoutStopSec=0
+          Restart=always
+          
+          UMask=007
+          PrivateTmp=yes
+          LimitNOFILE=65535
+          PrivateDevices=yes
+          ProtectHome=yes
+          
+          NoNewPrivileges=true
+          MemoryDenyWriteExecute=true
+          ProtectKernelModules=true
+          ProtectKernelTunables=true
+          ProtectControlGroups=true
+          RestrictRealtime=true
+        dest: /etc/systemd/system/redis-server.service.d/override.conf
+      when: ansible_os_family == "Debian"
+      notify:
+        - reload systemd
+        - restart redis
+        
+    - name: Create override directory (Debian/Ubuntu)
+      file:
+        path: /etc/systemd/system/redis-server.service.d
+        state: directory
+      when: ansible_os_family == "Debian"
+      
+    - name: Set kernel parameters for Redis
+      sysctl:
+        name: "{{ item.name }}"
+        value: "{{ item.value }}"
+        state: present
+        reload: yes
+      loop:
+        - { name: vm.overcommit_memory, value: 1 }
+        - { name: net.core.somaxconn, value: 65535 }
+        
+    - name: Disable transparent hugepages
+      copy:
+        content: |
+          #!/bin/bash
+          echo never > /sys/kernel/mm/transparent_hugepage/enabled
+          echo never > /sys/kernel/mm/transparent_hugepage/defrag
+        dest: /etc/rc.local
+        mode: '0755'
+        
+    - name: Create Redis monitoring script
+      copy:
+        content: |
+          #!/bin/bash
+          
+          REDIS_CLI="{{ 'redis-cli' if redis_password is not defined else 'redis-cli -a ' + redis_password }}"
+          
+          echo "=== Redis Server Status ==="
+          if systemctl is-active --quiet redis{{ '-server' if ansible_os_family == 'Debian' else '' }}; then
+              echo "Redis service: Running"
+          else
+              echo "Redis service: Stopped"
+              exit 1
+          fi
+          
+          echo ""
+          echo "=== Redis Info ==="
+          $REDIS_CLI info server | grep -E "(redis_version|process_id|uptime_in_seconds|tcp_port)"
+          
+          echo ""
+          echo "=== Memory Usage ==="
+          $REDIS_CLI info memory | grep -E "(used_memory_human|used_memory_peak_human|maxmemory_human)"
+          
+          echo ""
+          echo "=== Connected Clients ==="
+          $REDIS_CLI info clients | grep -E "(connected_clients|blocked_clients)"
+          
+          echo ""
+          echo "=== Keyspace ==="
+          $REDIS_CLI info keyspace
+          
+          echo ""
+          echo "=== Persistence ==="
+          $REDIS_CLI info persistence | grep -E "(rdb_last_save_time|aof_enabled|aof_last_rewrite_time_sec)"
+          
+          echo ""
+          echo "=== Slow Log (Last 5) ==="
+          $REDIS_CLI slowlog get 5
+          
+          echo ""
+          echo "=== Redis Configuration ==="
+          $REDIS_CLI config get maxmemory
+          $REDIS_CLI config get maxmemory-policy
+        dest: /usr/local/bin/redis_monitor.sh
+        owner: root
+        group: root
+        mode: '0755'
+        
+    - name: Create Redis backup script
+      copy:
+        content: |
+          #!/bin/bash
+          
+          BACKUP_DIR="{{ redis_backup_dir | default('/var/backups/redis') }}"
+          DATE=$(date +%Y%m%d_%H%M%S)
+          REDIS_DATA_DIR="/var/lib/redis"
+          RETENTION_DAYS="{{ redis_backup_retention | default('7') }}"
+          
+          # Create backup directory
+          mkdir -p "$BACKUP_DIR"
+          
+          # Stop Redis to ensure consistent backup
+          systemctl stop redis{{ '-server' if ansible_os_family == 'Debian' else '' }}
+          
+          # Backup Redis data
+          if [ -f "$REDIS_DATA_DIR/dump.rdb" ]; then
+              cp "$REDIS_DATA_DIR/dump.rdb" "$BACKUP_DIR/dump_$DATE.rdb"
+              gzip "$BACKUP_DIR/dump_$DATE.rdb"
+          fi
+          
+          if [ -f "$REDIS_DATA_DIR/appendonly.aof" ]; then
+              cp "$REDIS_DATA_DIR/appendonly.aof" "$BACKUP_DIR/appendonly_$DATE.aof"
+              gzip "$BACKUP_DIR/appendonly_$DATE.aof"
+          fi
+          
+          # Start Redis again
+          systemctl start redis{{ '-server' if ansible_os_family == 'Debian' else '' }}
+          
+          # Remove old backups
+          find "$BACKUP_DIR" -name "*.gz" -mtime +$RETENTION_DAYS -delete
+          
+          echo "Redis backup completed: $BACKUP_DIR ($(date))"
+        dest: /usr/local/bin/redis_backup.sh
+        owner: root
+        group: root
+        mode: '0755'
+      when: redis_backup_enabled | default(false)
+      
+    - name: Schedule Redis backups
+      cron:
+        name: "Redis backup"
+        minute: "0"
+        hour: "3"
+        job: "/usr/local/bin/redis_backup.sh"
+        user: root
+      when: redis_backup_enabled | default(false)
+      
+    - name: Start and enable Redis service
+      systemd:
+        name: "redis{{ '-server' if ansible_os_family == 'Debian' else '' }}"
+        state: started
+        enabled: yes
+        daemon_reload: yes
+        
+    - name: Wait for Redis to start
+      wait_for:
+        port: 6379
+        host: "{{ redis_bind_address | default('127.0.0.1') }}"
+        delay: 5
+        timeout: 30
+        
+    - name: Test Redis connection
+      command: "redis-cli{{ ' -a ' + redis_password if redis_password is defined else '' }} ping"
+      register: redis_ping
+      changed_when: false
+      
+    - name: Display Redis status
+      debug:
+        msg:
+          - "Redis installation completed successfully"
+          - "Service status: {{ redis_ping.stdout if redis_ping.stdout is defined else 'Unknown' }}"
+          - "Bind address: {{ redis_bind_address | default('127.0.0.1') }}:6379"
+          - "Max memory: {{ redis_maxmemory | default('1gb') }}"
+          - "Password protection: {{ 'Enabled' if redis_password is defined else 'Disabled' }}"
+          - "Monitor Redis: /usr/local/bin/redis_monitor.sh"
+          - "Backup script: {{ '/usr/local/bin/redis_backup.sh' if redis_backup_enabled | default(false) else 'Not configured' }}"
+          
+  handlers:
+    - name: reload systemd
+      systemd:
+        daemon_reload: yes
+        
+    - name: restart redis
+      systemd:
+        name: "redis{{ '-server' if ansible_os_family == 'Debian' else '' }}"
+        state: restarted
